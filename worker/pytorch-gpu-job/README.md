@@ -129,3 +129,32 @@ Examples:
   FP16 mixed precision, which only pays off on GPUs with tensor cores.
 - `examples/random_model.py` is a test fixture: random weights and a log that
   claims 99.9%. The platform's score is about 10%, and no PC's trust changes.
+
+## Training an OCR model from scratch
+
+[`examples/train_ocr.py`](../../examples/train_ocr.py) (in the repo root)
+trains a small reader of text lines (a CRNN with CTC loss, 6.4M parameters)
+from random weights. It draws its own training lines from vector fonts
+embedded in the script (the public-domain Hershey fonts), so it needs only
+this image's PyTorch and numpy, and downloads nothing:
+
+```
+python train_ocr.py --steps 20000
+```
+
+- It saves its progress by time like the other examples, and measures its
+  character error rate on fixed validation lines every `--eval-every` steps.
+- The download has `model.pt`, `metrics.json` (loss and error rate during
+  training) and `samples.png` (validation lines as the model sees them).
+- `--data lines.zip` adds your own labelled lines: PNGs and a
+  `metadata.jsonl` or `metadata.csv` giving each `file_name` its `text`.
+  Without labelled data it reads clean printed text in fonts like its own
+  best.
+- `python train_ocr.py --read model.pt page.png` splits a page into lines and
+  reads them into `page.txt`. It leaves out what isn't text (logos, pictures,
+  signatures, ruled lines), lines it isn't sure of (`--min-confidence 0.5`)
+  and lines of mostly symbols. `page.lines.json` lists every line it found,
+  with its confidence and why any was left out; `--keep-all` keeps them all.
+  Reading runs on the CPU type too.
+- The platform's checker scores classifiers only (one label per sample), so
+  these jobs are not scored: the error rate is the script's own measure.

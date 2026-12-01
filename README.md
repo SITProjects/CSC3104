@@ -28,7 +28,8 @@ of Technology.
   pages by AWS Lambda, in parallel, before the job starts.
 - **Job types.** OCR of PDFs (Tesseract), Python scripts, PyTorch training on
   CPU, and PyTorch training on NVIDIA (CUDA) or AMD (ROCm) GPUs, with trained
-  models scored on a node the platform controls.
+  models scored on a node the platform controls. GPU jobs can also train a
+  small OCR model from scratch ([`examples/train_ocr.py`](examples/train_ocr.py)).
 - **Web app and API.** Submit jobs, follow live progress and download results.
   Admins get a dashboard for jobs, users, events, burst cost and campus
   workers, including adding a lab PC to the cluster without a shell on the hub.
