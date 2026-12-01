@@ -27,6 +27,10 @@ Options:
 To read text with a trained model, upload model.pt with the images and run:
     python train_ocr.py --read model.pt page.png
 It splits each image into lines of text, reads them and writes <image>.txt.
+It leaves out what isn't text (logos, pictures, signatures, ruled lines),
+lines it isn't sure of (--min-confidence 0.5) and lines of mostly symbols.
+<image>.lines.json lists every line it found, with its confidence and why
+any was left out; --keep-all keeps them all.
 Reading is light enough for the CPU job type ("Python with PyTorch (CPU)").
 
 What it does, all logged:
@@ -93,6 +97,10 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".g
 METADATA_FILES = ("metadata.jsonl", "metadata.csv", "labels.jsonl", "labels.csv")
 IMAGE_KEYS = ("file_name", "image", "file")
 TEXT_KEYS = ("text", "label", "transcription")
+# --read leaves out bands of ink that aren't text, measured against the page's usual line height
+TALL_BAND = 3.0  # taller than this many usual lines: a logo, picture or signature
+THIN_BAND = 0.3  # thinner than this: a ruled line or specks (a line of x-height letters is about 0.4)
+SOLID_BAND = 0.6  # more of its box inked than this: a solid block, not letters
 
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "output"))
 CHECKPOINT_DIR = Path(os.environ.get("CHECKPOINT_DIR", "checkpoint"))
@@ -529,14 +537,14 @@ def otsu(values: np.ndarray) -> float:
     return float(centres[np.argmax(between)])
 
 
-def find_lines(grey: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """
-    The lines of text in an image, top to bottom, as (top, bottom, left,
-    right): runs of rows with ink, split by blank rows. It suits pages in one
-    column; lines that touch are taken as one.
-    """
+def ink_mask(grey: np.ndarray) -> np.ndarray:
+    """Where an image has ink: darker than both a fixed level and the image's own split (Otsu)."""
     ink = 1 - grey
-    mask = ink > max(0.25, otsu(ink))
+    return ink > max(0.25, otsu(ink))
+
+
+def bands(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Runs of rows with ink, split by blank rows, top to bottom, as (top, bottom, left, right)."""
     rows = mask.sum(1) > max(1, mask.shape[1] // 500)
     lines, top = [], None
     for y, inked in enumerate([*rows, False]):
@@ -553,6 +561,65 @@ def find_lines(grey: np.ndarray) -> list[tuple[int, int, int, int]]:
         if bottom - top >= 3 and len(columns):
             found.append((top, bottom, int(columns[0]), int(columns[-1]) + 1))
     return found
+
+
+def find_lines(grey: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """
+    The lines of text in an image, top to bottom, as (top, bottom, left,
+    right): runs of rows with ink, split by blank rows. It suits pages in one
+    column; lines that touch are taken as one.
+    """
+    return bands(ink_mask(grey))
+
+
+def column_runs(mask: np.ndarray, gap: int) -> list[tuple[int, int]]:
+    """Runs of columns with ink, split where more than gap blank columns lie between them."""
+    columns = np.flatnonzero(mask.any(0))
+    if not len(columns):
+        return []
+    breaks = np.flatnonzero(np.diff(columns) > gap + 1)
+    starts = [columns[0], *columns[breaks + 1]]
+    stops = [*columns[breaks] + 1, columns[-1] + 1]
+    return [(int(a), int(b)) for a, b in zip(starts, stops, strict=True)]
+
+
+def not_text(mask: np.ndarray, box: tuple[int, int, int, int], usual: float | None) -> str | None:
+    """Why a band of ink isn't a line of text, or None if it may be one. usual: the page's usual line height."""
+    top, bottom, left, right = box
+    if usual is not None and bottom - top > TALL_BAND * usual:
+        return "taller than a line of text: a logo, picture or signature"
+    if usual is not None and bottom - top < THIN_BAND * usual:
+        return "thinner than a line of text: a ruled line or specks"
+    if mask[top:bottom, left:right].mean() > SOLID_BAND:
+        return "a solid block of ink"
+    return None
+
+
+def page_lines(grey: np.ndarray) -> list[tuple[tuple[int, int, int, int], str | None]]:
+    """
+    The bands of ink on a page for --read, top to bottom, each with the reason
+    it isn't a line of text, or None. Logos, pictures and signatures stand out
+    by height. A band much taller than the page's usual line is first split at
+    wide blank columns, so the address beside a logo is still read, and any
+    part that is still too tall is left out. So are ruled lines, specks and
+    solid blocks.
+    """
+    mask = ink_mask(grey)
+    found = bands(mask)
+    # with fewer than 3 bands there is no telling what a usual line is
+    usual = float(np.median([bottom - top for top, bottom, _, _ in found])) if len(found) >= 3 else None
+    out = []
+    for box in found:
+        top, bottom = box[0], box[1]
+        if usual is None or bottom - top <= TALL_BAND * usual:
+            out.append((box, not_text(mask, box, usual)))
+            continue
+        pieces = []
+        for start, stop in column_runs(mask[top:bottom], gap=round(1.5 * usual)):
+            for t, b, left, right in bands(mask[top:bottom, start:stop]):
+                pieces.append((top + t, top + b, start + left, start + right))
+        out += [(piece, not_text(mask, piece, usual)) for piece in pieces or [box]]
+    return out
 
 
 def fit_line(grey: np.ndarray, top: int, bottom: int, left: int, right: int) -> np.ndarray:
@@ -697,6 +764,38 @@ def decode(indices: list[int], charset: str) -> str:
             out.append(charset[index - 1])
         previous = index
     return "".join(out)
+
+
+def read_line(logits: torch.Tensor, charset: str) -> tuple[str, float]:
+    """
+    decode() for one line's (steps, classes) logits, with the model's
+    confidence: the mean probability it gave the characters it read.
+    """
+    probability, best = logits.float().softmax(-1).max(-1)
+    out, sure, previous = [], [], 0
+    for p, index in zip(probability.tolist(), best.tolist(), strict=True):
+        if index != previous and index != 0:
+            out.append(charset[index - 1])
+            sure.append(p)
+        previous = index
+    return "".join(out), sum(sure) / len(sure) if sure else 0.0
+
+
+def mostly_symbols(text: str) -> bool:
+    """Under 30% of the characters, spaces aside, are letters or digits: rules, borders, dots and noise."""
+    chars = [c for c in text if not c.isspace()]
+    return sum(c.isalnum() for c in chars) < max(1, 0.3 * len(chars))
+
+
+def doubt(text: str, confidence: float, min_confidence: float) -> str | None:
+    """Why --read should leave out a line it has read, or None to keep it."""
+    if not text.strip():
+        return "nothing read"
+    if confidence < min_confidence:
+        return f"unsure: confidence under {min_confidence}"
+    if mostly_symbols(text):
+        return "mostly symbols, not words or numbers"
+    return None
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -941,7 +1040,12 @@ def train(args: argparse.Namespace) -> None:
 
 
 def read(args: argparse.Namespace) -> None:
-    """Reads each image's lines of text with a trained model and writes <image>.txt."""
+    """
+    Reads each image's lines of text with a trained model. The lines it keeps
+    go to <image>.txt; every band of ink it found goes to <image>.lines.json,
+    with its box, what was read, the confidence and the reason for leaving it
+    out, if any.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
         bundle = torch.load(args.read, map_location=device, weights_only=True)
@@ -965,14 +1069,31 @@ def read(args: argparse.Namespace) -> None:
         except Exception as exc:  # noqa: BLE001 - one bad image shouldn't stop the rest
             log(f"Skipping {path}: {exc}")
             continue
-        texts = []
+        lines = []
         with torch.inference_mode():
-            for box in find_lines(grey):
-                line = torch.from_numpy(fit_line(grey, *box)).to(device)
-                logits = model(line.sub(0.5).div(0.5)[None, None])
-                texts.append(decode(logits[0].argmax(1).tolist(), charset))
-        (OUTPUT_DIR / f"{path.stem}.txt").write_text("\n".join(texts) + "\n", encoding="utf-8")
-        log(f"{path}: {len(texts)} line(s) read, written to {OUTPUT_DIR / (path.stem + '.txt')}")
+            for box, reason in page_lines(grey):
+                entry = dict(zip(("top", "bottom", "left", "right"), box, strict=True))
+                if reason is None or args.keep_all:
+                    line = torch.from_numpy(fit_line(grey, *box)).to(device)
+                    text, confidence = read_line(model(line.sub(0.5).div(0.5)[None, None])[0], charset)
+                    entry.update(text=text, confidence=round(confidence, 3))
+                    reason = reason or doubt(text, confidence, args.min_confidence)
+                entry["kept"] = reason is None or args.keep_all
+                if reason is not None:
+                    entry["reason"] = reason
+                lines.append(entry)
+        texts = [entry["text"] for entry in lines if entry["kept"]]
+        (OUTPUT_DIR / f"{path.stem}.txt").write_text("".join(text + "\n" for text in texts), encoding="utf-8")
+        report = {"image": path.name, "model": Path(args.read).name, "min_confidence": args.min_confidence,
+                  "keep_all": args.keep_all, "lines": lines}
+        (OUTPUT_DIR / f"{path.stem}.lines.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n",
+                                                            encoding="utf-8")
+        left_out = len(lines) - len(texts)
+        log(
+            f"{path}: {len(texts)} line(s) kept of {len(lines)} found"
+            + (f", {left_out} left out (reasons in {path.stem}.lines.json)" if left_out else "")
+            + f", written to {OUTPUT_DIR / (path.stem + '.txt')}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -987,6 +1108,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val-lines", type=int, default=512, help="drawn lines to measure the CER on")
     parser.add_argument("--eval-every", type=int, default=1000, help="steps between CER measurements")
     parser.add_argument("--save-seconds", type=float, default=300, help="seconds between checkpoints")
+    parser.add_argument(
+        "--min-confidence", type=float, default=0.5, help="with --read: leave out lines read with less (0 to 1)"
+    )
+    parser.add_argument(
+        "--keep-all", action="store_true", help="with --read: keep every band of ink, even logos and rules"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--allow-cpu", action="store_true", help="train on the CPU if there is no GPU")
     args = parser.parse_args()
@@ -996,6 +1123,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--steps, --batch-size and --eval-every must be positive, --val-lines at least 64")
     if not 0 <= args.real_fraction <= 1:
         parser.error("--real-fraction must be between 0 and 1")
+    if not 0 <= args.min_confidence <= 1:
+        parser.error("--min-confidence must be between 0 and 1")
     return args
 
 

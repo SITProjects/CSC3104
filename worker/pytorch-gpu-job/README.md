@@ -151,6 +151,10 @@ python train_ocr.py --steps 20000
   Without labelled data it reads clean printed text in fonts like its own
   best.
 - `python train_ocr.py --read model.pt page.png` splits a page into lines and
-  reads them. That runs on the CPU type too.
+  reads them into `page.txt`. It leaves out what isn't text (logos, pictures,
+  signatures, ruled lines), lines it isn't sure of (`--min-confidence 0.5`)
+  and lines of mostly symbols. `page.lines.json` lists every line it found,
+  with its confidence and why any was left out; `--keep-all` keeps them all.
+  Reading runs on the CPU type too.
 - The platform's checker scores classifiers only (one label per sample), so
   these jobs are not scored: the error rate is the script's own measure.
